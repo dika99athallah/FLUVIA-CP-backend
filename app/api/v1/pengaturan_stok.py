@@ -3,6 +3,7 @@ from contextlib import closing
 from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel, Field
 
+from app.database.storage import is_postgres, transaction
 from app.core.akses_transaksi import connect, require_admin, require_superadmin
 
 router = APIRouter(prefix="/api/v1/admin/pengaturan/stok", tags=["Pengaturan stok"])
@@ -14,6 +15,8 @@ class StockSettings(BaseModel):
 
 
 def prepare(db):
+    if is_postgres(db):
+        return
     db.execute("""CREATE TABLE IF NOT EXISTS pengaturan_stok(
         id INTEGER PRIMARY KEY CHECK(id = 1),
         minimum_stock INTEGER NOT NULL CHECK(minimum_stock >= 0)
@@ -35,7 +38,7 @@ def stock_settings(response: Response):
 
 @router.put("", response_model=StockSettings, dependencies=[Depends(require_superadmin)])
 def save_stock_settings(settings: StockSettings):
-    with closing(connect()) as db, db:
+    with closing(connect()) as db, transaction(db):
         prepare(db)
         db.execute("""INSERT INTO pengaturan_stok(id,minimum_stock) VALUES(1,?)
                    ON CONFLICT(id) DO UPDATE SET minimum_stock=excluded.minimum_stock""",

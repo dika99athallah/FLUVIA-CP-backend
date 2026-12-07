@@ -4,8 +4,9 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
+from app.database.storage import has_table, is_postgres, json_value, transaction
 from app.core.akses_transaksi import connect, require_admin, require_superadmin
-from app.database.system_settings import SystemSettings, has_table, read_settings, write_settings
+from app.database.system_settings import SystemSettings, read_settings, write_settings
 
 router = APIRouter(prefix="/api/v1", tags=["Pengaturan sistem"])
 SCOPES = {
@@ -40,8 +41,7 @@ def save_settings(body: Update):
     fields = SCOPES[body.section]
     if body.section == "Informasi Umum" and not whatsapp_digits(body.settings.whatsapp):
         raise HTTPException(422, "Gunakan nomor WhatsApp Indonesia yang valid.")
-    with closing(connect()) as db, db:
-        db.execute("BEGIN IMMEDIATE")
+    with closing(connect()) as db, transaction(db):
         current = read_settings(db)
         updated = current.model_copy(update=body.settings.model_dump(include=set(fields)))
         write_settings(db, updated)
@@ -59,8 +59,9 @@ def public_info(response: Response):
         settings = read_settings(db)
         info = settings.model_dump(include={"system", "business", "email", "whatsapp", "address"})
         if has_table(db, "website_content"):
-            footer = db.execute("""SELECT json_extract(published,'$.footer.phone') AS phone,
-                                          json_extract(published,'$.footer.address') AS address
+            phone = json_value(db, "published", "footer", "phone")
+            address = json_value(db, "published", "footer", "address")
+            footer = db.execute(f"""SELECT {phone} AS phone, {address} AS address
                                    FROM website_content WHERE id=1""").fetchone()
             if footer and settings.whatsapp == defaults.whatsapp and whatsapp_digits(footer["phone"] or ""):
                 info["whatsapp"] = footer["phone"]
@@ -78,11 +79,15 @@ def notifications(response: Response):
         pending = 0
         low_stock = 0
         if settings.notifications and has_table(db, "pesanan"):
-            pending = db.execute("""SELECT count(*) FROM pesanan
-                WHERE json_extract(data,'$.status')='menunggu_konfirmasi'""").fetchone()[0]
+            status = json_value(db, "data", "status")
+            pending = db.execute(f"""SELECT count(*) FROM pesanan
+                WHERE {status}='menunggu_konfirmasi'""").fetchone()[0]
         if settings.stockAlert and has_table(db, "katalog_produk"):
-            low_stock = db.execute("""SELECT count(*) FROM katalog_produk
-                WHERE json_extract(data,'$.active')=1
-                  AND (stock=0 OR stock<json_extract(data,'$.minimum'))""").fetchone()[0]
+            active = json_value(db, "data", "active")
+            if is_postgres(db):
+                active = f"CAST(({active}) AS BOOLEAN)"
+            minimum = json_value(db, "data", "minimum")
+            low_stock = db.execute(f"""SELECT count(*) FROM katalog_produk
+                WHERE {active} AND (stock=0 OR stock<CAST(({minimum}) AS BIGINT))""").fetchone()[0]
         return {"notifications": settings.notifications, "stockAlert": settings.stockAlert,
                 "pendingOrders": pending, "lowStockProducts": low_stock}

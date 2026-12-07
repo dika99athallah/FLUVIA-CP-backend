@@ -2,13 +2,13 @@ import json
 import os
 from contextlib import closing
 from pathlib import Path
-import sqlite3
 from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
+from app.database.storage import connect, is_postgres, json_value, order_column, transaction
 from app.core.akses_transaksi import require_admin
 from . import router as orders
 from .pengaturan_stok import minimum_stock
@@ -40,10 +40,11 @@ def log_stock(db, key, before, after, jenis, catatan):
 
 
 def seed(db):
-    db.execute("""CREATE TABLE IF NOT EXISTS katalog_produk(
-        id TEXT PRIMARY KEY, data TEXT NOT NULL, stock INTEGER NOT NULL CHECK(stock>=0),
-        revision INTEGER NOT NULL DEFAULT 1, updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
-    db.execute("""CREATE TABLE IF NOT EXISTS mutasi_stok(id INTEGER PRIMARY KEY, produk TEXT NOT NULL,
+    if not is_postgres(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS katalog_produk(
+            id TEXT PRIMARY KEY, data TEXT NOT NULL, stock INTEGER NOT NULL CHECK(stock>=0),
+            revision INTEGER NOT NULL DEFAULT 1, updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS mutasi_stok(id INTEGER PRIMARY KEY, produk TEXT NOT NULL,
                sebelum INTEGER NOT NULL, sesudah INTEGER NOT NULL, jenis TEXT NOT NULL, catatan TEXT NOT NULL,
                dibuat TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
     if db.execute("SELECT 1 FROM katalog_produk LIMIT 1").fetchone():
@@ -61,12 +62,12 @@ def seed(db):
                       minOrder=p["minimum"], step=p["step"], minimum=None, active=p.get("aktif",True),
                       description="\n\n".join(p.get("deskripsi",[])), imageUrl=p.get("img"),
                       metadata={k:p[k] for k in ("spesifikasi","grosir","luarJawa","kegunaan","aturanPakaiLabel","aturanPakai") if k in p})
-        db.execute("INSERT OR IGNORE INTO katalog_produk(id,data,stock) VALUES(?,?,?)",
+        db.execute("INSERT INTO katalog_produk(id,data,stock) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
                    (p["id"],json.dumps(record,ensure_ascii=False),p["stok"]))
 
 
 def record(row):
-    key, data, stock, revision, updated = row
+    key, data, stock, revision, updated = (row[field] for field in ("id", "data", "stock", "revision", "updated"))
     return dict(json.loads(data), id=key, stock=stock, revision=revision, lastUpdated=updated)
 
 
@@ -78,9 +79,9 @@ def public(p):
 
 
 def katalog():
-    with closing(sqlite3.connect(orders.DB_PATH)) as db, db:
+    with closing(connect(orders.DB_PATH)) as db, transaction(db):
         seed(db)
-        return [record(r) for r in db.execute("SELECT * FROM katalog_produk ORDER BY rowid")]
+        return [record(r) for r in db.execute(f"SELECT * FROM katalog_produk ORDER BY {order_column(db)}")]
 
 
 @router.get("/produk")
@@ -99,8 +100,7 @@ def save(p, key=None):
     creating = key is None
     key = key or "p-"+uuid4().hex
     data = p.model_dump(exclude={"stock","revision"})
-    with closing(sqlite3.connect(orders.DB_PATH)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
+    with closing(connect(orders.DB_PATH)) as db, transaction(db):
         seed(db)
         if creating:
             if "minimum" not in p.model_fields_set:
@@ -153,11 +153,11 @@ def reserve(db, items):
 @router.get("/admin/produk/riwayat",dependencies=[Depends(require_admin)])
 def riwayat(response: Response):
     response.headers["Cache-Control"]="no-store"
-    with closing(sqlite3.connect(orders.DB_PATH)) as db, db:
+    with closing(connect(orders.DB_PATH)) as db, transaction(db):
         seed(db)
-        db.row_factory=sqlite3.Row
-        return [dict(r) for r in db.execute("""
-            SELECT m.id, m.dibuat, json_extract(k.data,'$.name') AS nama,
+        name = json_value(db, "k.data", "name")
+        return [dict(r) for r in db.execute(f"""
+            SELECT m.id, m.dibuat, {name} AS nama,
                    m.sebelum,m.sesudah,m.jenis,m.catatan
             FROM mutasi_stok m JOIN katalog_produk k ON k.id=m.produk
             ORDER BY m.id DESC LIMIT 100""")]

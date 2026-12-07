@@ -2,6 +2,8 @@ from typing import Annotated
 
 from pydantic import BaseModel, Field, StringConstraints
 
+from app.database.storage import has_table, is_postgres
+
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 
 
@@ -19,10 +21,6 @@ class SystemSettings(BaseModel):
     forcePasswordChange: bool = True
 
 
-def has_table(db, name):
-    return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone() is not None
-
-
 def read_settings(db):
     if not has_table(db, "pengaturan_sistem"):
         return SystemSettings()
@@ -31,7 +29,8 @@ def read_settings(db):
 
 
 def write_settings(db, value):
-    db.execute("""CREATE TABLE IF NOT EXISTS pengaturan_sistem(
-        id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)""")
+    if not is_postgres(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS pengaturan_sistem(
+            id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)""")
     db.execute("""INSERT INTO pengaturan_sistem VALUES(1,?)
                ON CONFLICT(id) DO UPDATE SET data=excluded.data""", (value.model_dump_json(),))

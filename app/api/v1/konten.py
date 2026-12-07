@@ -5,6 +5,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field, field_validator
 
+from app.database.storage import is_postgres, transaction
 from app.core.akses_transaksi import connect, require_admin
 from .feedback import prepare as prepare_feedback
 
@@ -101,8 +102,9 @@ class ContentEdit(BaseModel):
 
 
 def state(db):
-    db.execute("""CREATE TABLE IF NOT EXISTS website_content(
-        id INTEGER PRIMARY KEY CHECK(id=1), draft TEXT, published TEXT, revision INTEGER NOT NULL)""")
+    if not is_postgres(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS website_content(
+            id INTEGER PRIMARY KEY CHECK(id=1), draft TEXT, published TEXT, revision INTEGER NOT NULL)""")
     row = db.execute("SELECT draft,published,revision FROM website_content WHERE id=1").fetchone()
     return {
         "draft": json.loads(row["draft"]) if row and row["draft"] else None,
@@ -123,8 +125,7 @@ def save_content(body: ContentEdit):
     encoded = body.content.model_dump_json()
     if len(encoded.encode()) > 8_000_000:
         raise HTTPException(413, "Ukuran konten melebihi batas. Perkecil gambar.")
-    with closing(connect()) as db, db:
-        db.execute("BEGIN IMMEDIATE")
+    with closing(connect()) as db, transaction(db):
         current = state(db)
         if body.revision != current["revision"]:
             raise HTTPException(409, "Konten sudah diubah. Muat ulang sebelum menyimpan.")
@@ -149,7 +150,7 @@ def public_content(response: Response):
             ids = content["reviews"]
             placeholders = ",".join("?" for _ in ids)
             query = f"""SELECT name AS nama,comment AS kutipan,rating
-                        FROM customer_feedback WHERE status='Ditinjau' AND publish_consent=1
+                        FROM customer_feedback WHERE status='Ditinjau' AND publish_consent=TRUE
                         AND id IN ({placeholders}) ORDER BY id"""
             if content["reviewOrder"] == "Terbaru terlebih dahulu":
                 query += " DESC"

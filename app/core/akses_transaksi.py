@@ -15,6 +15,7 @@ from typing import Annotated
 
 from fastapi import Cookie, Depends, HTTPException
 
+from app.database.storage import connect as open_database, has_table, is_postgres, transaction
 from app.database.system_settings import read_settings
 
 DB = Path(__file__).resolve().parents[2] / "fluvia.sqlite3"
@@ -31,13 +32,12 @@ def token_hash(token):
 
 
 def connect():
-    db = sqlite3.connect(DB)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys=ON")
-    return db
+    return open_database(DB)
 
 
 def ensure_accounts(db):
+    if is_postgres(db):
+        return
     db.execute("""CREATE TABLE IF NOT EXISTS admin_accounts(
         id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE COLLATE NOCASE,
         role TEXT NOT NULL CHECK(role IN ('admin','superadmin')),
@@ -60,10 +60,10 @@ def ensure_accounts(db):
 def import_legacy(db):
     if db.execute("SELECT 1 FROM admin_accounts WHERE id='legacy-admin'").fetchone():
         return
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='akses_transaksi'").fetchone():
-        db.execute("""INSERT OR IGNORE INTO admin_accounts(id,name,email,role,active,salt,hash,password_changed_at)
-            SELECT 'legacy-admin','Nadia Sari','nadia@fluvia.id','admin',1,salt,hash,CURRENT_TIMESTAMP
-            FROM akses_transaksi WHERE id=1""")
+    if has_table(db, "akses_transaksi"):
+        db.execute("""INSERT INTO admin_accounts(id,name,email,role,active,salt,hash,password_changed_at)
+            SELECT 'legacy-admin','Nadia Sari','nadia@fluvia.id','admin',TRUE,salt,hash,CURRENT_TIMESTAMP
+            FROM akses_transaksi WHERE id=1 ON CONFLICT DO NOTHING""")
 
 
 def public_account(row):
@@ -78,7 +78,7 @@ def require_session(token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] =
     with closing(connect()) as db:
         ensure_accounts(db)
         account = db.execute("""SELECT a.* FROM admin_accounts a JOIN admin_sessions s ON a.id=s.account
-            WHERE s.token=? AND s.expires>? AND a.active=1""", (token_hash(token), int(time.time()))).fetchone()
+            WHERE s.token=? AND s.expires>? AND a.active=TRUE""", (token_hash(token), int(time.time()))).fetchone()
         if account is None:
             raise HTTPException(401, "Silakan login kembali.")
         return session_account(db, account)
@@ -124,22 +124,21 @@ def setup():
         raise SystemExit("Panjang password tidak sesuai atau konfirmasi berbeda.")
     salt = secrets.token_bytes(16)
     hashed = digest(password, salt)
-    with closing(connect()) as db, db:
-        db.execute("BEGIN IMMEDIATE")
+    with closing(connect()) as db, transaction(db):
         ensure_accounts(db)
         import_legacy(db)
-        existing = db.execute("SELECT id,role FROM admin_accounts WHERE email=?", (email,)).fetchone()
+        existing = db.execute("SELECT id,role FROM admin_accounts WHERE lower(email)=lower(?)", (email,)).fetchone()
         if existing and existing["role"] != role:
             raise SystemExit("Email sudah dipakai oleh peran lain. Pakai email khusus untuk setiap peran.")
         if existing:
-            db.execute("UPDATE admin_accounts SET salt=?,hash=?,active=1,password_changed_at=CURRENT_TIMESTAMP WHERE id=?", (salt, hashed, existing["id"]))
+            db.execute("UPDATE admin_accounts SET salt=?,hash=?,active=TRUE,password_changed_at=CURRENT_TIMESTAMP WHERE id=?", (salt, hashed, existing["id"]))
             db.execute("DELETE FROM admin_sessions WHERE account=?", (existing["id"],))
         else:
             name = "Super Admin" if options.superadmin else "Admin FLUVIA"
             account_id = "legacy-admin" if email == "nadia@fluvia.id" and not db.execute(
                 "SELECT 1 FROM admin_accounts WHERE id='legacy-admin'").fetchone() else secrets.token_hex(16)
             db.execute("""INSERT INTO admin_accounts(id,name,email,role,active,salt,hash,password_changed_at)
-                          VALUES(?,?,?,?,1,?,?,CURRENT_TIMESTAMP)""", (account_id, name, email, role, salt, hashed))
+                          VALUES(?,?,?,?,TRUE,?,?,CURRENT_TIMESTAMP)""", (account_id, name, email, role, salt, hashed))
     print(f"Akun {email} ({role}) siap dipakai.")
 
 

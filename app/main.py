@@ -1,7 +1,8 @@
 import os
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from app.database.storage import DATABASE_ERRORS, check_connection, engine
 from app.api.v1.aktivitas import router as aktivitas_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.backup import router as backup_router
@@ -33,3 +34,13 @@ async def protect_browser_writes(request: Request, call_next):
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+
+@app.get("/health/db")
+def database_health():
+    try:
+        check_connection()
+        return {"status": "ok", "engine": engine()}
+    except DATABASE_ERRORS as error:
+        raise HTTPException(503, "Koneksi database atau skema belum siap.") from error

@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Response
 
+from app.database.storage import is_postgres, jakarta_day, transaction
 from app.core.akses_transaksi import connect, require_superadmin
 
 router = APIRouter(
@@ -15,6 +16,8 @@ Category = Literal["Pesanan", "Akun Admin"]
 
 
 def prepare(db):
+    if is_postgres(db):
+        return
     db.execute("""CREATE TABLE IF NOT EXISTS aktivitas_admin (
         id INTEGER PRIMARY KEY,
         actor_id TEXT NOT NULL,
@@ -51,33 +54,38 @@ def list_activity(
     page: Annotated[int, Query(ge=1, le=1_000_000)] = 1,
 ):
     response.headers["Cache-Control"] = "no-store"
+    with closing(connect()) as db:
+        prepare(db)
+        return query_activity(db, actor, category, day, q, page)
+
+
+def query_activity(db, actor, category, day, q, page):
     conditions = []
     params = []
-    for column, value in (("actor_id", actor), ("category", category), ("date(occurred_at, '+7 hours')", day)):
+    for column, value in (("actor_id", actor), ("category", category), (jakarta_day(db, "occurred_at"), day)):
         if value is not None:
             conditions.append(column + " = ?")
             params.append(str(value))
     term = q.strip().lower()
     if term:
-        conditions.append("""instr(lower(actor_name || ' ' || action || ' ' || target_id ||
+        contains = "strpos" if is_postgres(db) else "instr"
+        conditions.append(f"""{contains}(lower(actor_name || ' ' || action || ' ' || target_id ||
             ' ' || coalesce(target_name, '') || ' ' || category), ?) > 0""")
         params.append(term)
     where = " WHERE " + " AND ".join(conditions) if conditions else ""
     page_size = 25
-    with closing(connect()) as db, db:
-        prepare(db)
-        db.execute("BEGIN")
+    with transaction(db, write=False):
         total = db.execute("SELECT COUNT(*) FROM aktivitas_admin" + where, params).fetchone()[0]
         entries = db.execute("""SELECT id, actor_name AS name, actor_role AS role, category,
-            action, target_id AS targetId, target_name AS targetName, amount,
-            verified_total AS verifiedTotal, replace(occurred_at, ' ', 'T') || 'Z' AS occurredAt
+            action, target_id AS "targetId", target_name AS "targetName", amount,
+            verified_total AS "verifiedTotal", occurred_at AS "occurredAt"
             FROM aktivitas_admin""" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
             [*params, page_size, (page - 1) * page_size])
         actors = db.execute("""SELECT actor_id AS id, actor_name AS name, actor_role AS role
             FROM aktivitas_admin WHERE id IN (SELECT max(id) FROM aktivitas_admin GROUP BY actor_id)
             ORDER BY actor_name, actor_id""")
         return {
-            "items": [dict(row) for row in entries],
+            "items": [{**dict(row), "occurredAt": row["occurredAt"].replace(" ", "T") + "Z"} for row in entries],
             "total": total,
             "pageSize": page_size,
             "actors": [dict(row) for row in actors],

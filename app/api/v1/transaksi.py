@@ -1,11 +1,11 @@
 import json
-import sqlite3
 from contextlib import closing
 from datetime import date
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
+from app.database.storage import connect, jakarta_day, json_value, order_column, transaction
 from app.core.akses_transaksi import require_admin
 from . import router as orders
 from .aktivitas import record_activity
@@ -24,18 +24,17 @@ class Perubahan(BaseModel):
 @router.get("")
 def daftar(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    with closing(sqlite3.connect(orders.DB_PATH)) as db:
+    with closing(connect(orders.DB_PATH)) as db:
         orders.siapkan_tabel(db)
         return [orders.detail_pesanan(json.loads(data), dibuat) for data, dibuat in
-                db.execute("SELECT data, dibuat FROM pesanan ORDER BY dibuat DESC, rowid DESC")]
+                db.execute(f"SELECT data, dibuat FROM pesanan ORDER BY dibuat DESC, {order_column(db)} DESC")]
 
 
 @router.patch("/{nomor}")
 def ubah(nomor: str, perubahan: Perubahan, response: Response, user=Depends(require_admin)):
     response.headers["Cache-Control"] = "no-store"
-    with closing(sqlite3.connect(orders.DB_PATH)) as db, db:
+    with closing(connect(orders.DB_PATH)) as db, transaction(db):
         orders.siapkan_tabel(db)
-        db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT data, dibuat FROM pesanan WHERE nomor=?", (nomor,)).fetchone()
         if not row:
             raise HTTPException(404, "Pesanan tidak ditemukan.")
@@ -97,13 +96,17 @@ def ringkasan(response: Response, mulai: date | None = None, sampai: date | None
     if mulai and sampai and mulai > sampai:
         raise HTTPException(422, "Rentang tanggal tidak valid.")
     response.headers["Cache-Control"] = "no-store"
-    with closing(sqlite3.connect(orders.DB_PATH)) as db:
+    with closing(connect(orders.DB_PATH)) as db:
         orders.siapkan_tabel(db)
-        row = db.execute("""
+        status = json_value(db, "data", "status")
+        total = json_value(db, "data", "total")
+        amount = json_value(db, "data", "verifiedAmount")
+        day = jakarta_day(db, "dibuat")
+        row = db.execute(f"""
             SELECT COUNT(*),
-                   COALESCE(SUM(CASE WHEN json_extract(data,'$.status')='dibatalkan' THEN 1 ELSE 0 END),0),
-                   COALESCE(SUM(CASE WHEN json_extract(data,'$.status')!='dibatalkan' THEN json_extract(data,'$.total') ELSE 0 END),0),
-                   COALESCE(SUM(json_extract(data,'$.verifiedAmount')),0)
-            FROM pesanan WHERE date(dibuat,'+7 hours') BETWEEN ? AND ?
+                   COALESCE(SUM(CASE WHEN {status}='dibatalkan' THEN 1 ELSE 0 END),0),
+                   COALESCE(SUM(CASE WHEN {status}!='dibatalkan' THEN CAST(({total}) AS BIGINT) ELSE 0 END),0),
+                   COALESCE(SUM(CAST(({amount}) AS BIGINT)),0)
+            FROM pesanan WHERE {day} BETWEEN ? AND ?
         """, (str(mulai or date.min), str(sampai or date.max))).fetchone()
-    return dict(jumlah=row[0], batal=row[1], nilai=row[2], diterima=row[3])
+    return dict(jumlah=row[0], batal=row[1], nilai=int(row[2]), diterima=int(row[3]))

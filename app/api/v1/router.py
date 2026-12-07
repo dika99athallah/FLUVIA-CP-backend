@@ -1,5 +1,4 @@
 import json
-import sqlite3
 from contextlib import closing
 from pathlib import Path
 from typing import Annotated, Literal
@@ -9,6 +8,7 @@ from hashlib import sha256
 
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field, StringConstraints
+from app.database.storage import connect, is_postgres, transaction
 
 
 router = APIRouter(prefix="/api/v1", tags=["Pesanan"])
@@ -40,6 +40,8 @@ class Pesanan(BaseModel):
 
 
 def siapkan_tabel(db):
+    if is_postgres(db):
+        return
     db.execute("""
         CREATE TABLE IF NOT EXISTS pesanan (
             nomor TEXT PRIMARY KEY,
@@ -52,12 +54,12 @@ def siapkan_tabel(db):
 @router.post("/pesanan", status_code=201)
 def buat_pesanan(pesanan: Pesanan):
     from .produk import reserve, log_stock
-    with closing(sqlite3.connect(DB_PATH)) as db, db:
+    with closing(connect(DB_PATH)) as db, transaction(db):
         siapkan_tabel(db)
-        db.execute("BEGIN IMMEDIATE")
         request_id = str(pesanan.requestId) if pesanan.requestId else None
         if request_id:
-            db.execute("CREATE TABLE IF NOT EXISTS checkout_request(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, hasil TEXT NOT NULL)")
+            if not is_postgres(db):
+                db.execute("CREATE TABLE IF NOT EXISTS checkout_request(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, hasil TEXT NOT NULL)")
             fingerprint = sha256(pesanan.model_dump_json().encode()).hexdigest()
             previous = db.execute("SELECT fingerprint,hasil FROM checkout_request WHERE id=?", (request_id,)).fetchone()
             if previous:
@@ -111,7 +113,7 @@ def wa_baku(wa: str) -> str:
 @router.post("/pesanan/status")
 def cek_status(pencarian: PencarianPesanan, response: Response):
     nomor = pencarian.nomor.upper().lstrip("#")
-    with closing(sqlite3.connect(DB_PATH)) as db:
+    with closing(connect(DB_PATH)) as db:
         siapkan_tabel(db)
         row = db.execute("SELECT data, dibuat FROM pesanan WHERE nomor = ?", (nomor,)).fetchone()
 

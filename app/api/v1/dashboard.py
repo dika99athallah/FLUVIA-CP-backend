@@ -5,8 +5,8 @@ import json
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 
+from app.database.storage import has_table, jakarta_day, order_column
 from app.core.akses_transaksi import connect, require_admin
-from app.database.system_settings import has_table
 from . import router as orders
 from .backup import list_backups
 from .feedback import feedback_row
@@ -80,16 +80,17 @@ def dashboard(response: Response, mulai: date | None = None, sampai: date | None
     stock.sort(key=lambda item: ({"Habis": 0, "Menipis": 1, "Belum diatur": 2, "Aman": 3}[item["condition"]], item["name"]))
     with closing(connect()) as db:
         orders.siapkan_tabel(db)
-        rows = db.execute("""SELECT data, dibuat, date(dibuat,'+7 hours') AS day
-                            FROM pesanan WHERE date(dibuat,'+7 hours') BETWEEN ? AND ?
-                            ORDER BY dibuat DESC, rowid DESC""", (str(previous_start), str(end)))
+        day = jakarta_day(db, "dibuat")
+        rows = db.execute(f"""SELECT data, dibuat, {day} AS day
+                            FROM pesanan WHERE {day} BETWEEN ? AND ?
+                            ORDER BY dibuat DESC, {order_column(db)} DESC""", (str(previous_start), str(end)))
         metrics = order_metrics(rows, str(start))
         metrics.update(inventory=inventory, stock=stock[:5], activeProducts=len(stock),
                        lowStock=sum(item["condition"] in ("Habis", "Menipis") for item in stock))
         if user["role"] == "superadmin":
-            account_counts = db.execute("""SELECT count(*) AS total, coalesce(sum(active), 0) AS active,
-                                               max(last_login) AS lastLogin FROM admin_accounts WHERE role='admin'""").fetchone()
-            activity = db.execute("""SELECT id, actor_name AS name, action, target_id AS targetId,
+            account_counts = db.execute("""SELECT count(*) AS total, coalesce(sum(CASE WHEN active THEN 1 ELSE 0 END), 0) AS active,
+                                               max(last_login) AS "lastLogin" FROM admin_accounts WHERE role='admin'""").fetchone()
+            activity = db.execute("""SELECT id, actor_name AS name, action, target_id AS "targetId",
                                      occurred_at AS date FROM aktivitas_admin ORDER BY id DESC LIMIT 5""") if has_table(db, "aktivitas_admin") else []
             backups = list_backups(response)
             metrics.update(accounts=dict(account_counts), backup=backups[0] if backups else None,

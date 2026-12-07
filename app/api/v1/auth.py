@@ -1,7 +1,6 @@
 import hmac
 import os
 import secrets
-import sqlite3
 import time
 from contextlib import closing
 from typing import Annotated
@@ -9,6 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Response
 from pydantic import BaseModel, Field, StringConstraints
 
+from app.database.storage import INTEGRITY_ERRORS, transaction
 from app.core.akses_transaksi import (
     SESSION_COOKIE, SESSION_SECONDS, connect, digest, ensure_accounts, import_legacy,
     public_account, require_admin, require_session, require_superadmin, session_account, token_hash,
@@ -51,11 +51,10 @@ def cookie_secure():
 
 @router.post("/auth/login")
 def login(body: Login, response: Response):
-    with closing(connect()) as db, db:
-        db.execute("BEGIN IMMEDIATE")
+    with closing(connect()) as db, transaction(db):
         ensure_accounts(db)
         import_legacy(db)
-        row = db.execute("SELECT * FROM admin_accounts WHERE email=?", (body.email,)).fetchone()
+        row = db.execute("SELECT * FROM admin_accounts WHERE lower(email)=lower(?)", (body.email,)).fetchone()
         calculated = digest(body.password, row["salt"] if row else bytes(16))
         if not row or not hmac.compare_digest(calculated, row["hash"]) or not row["active"]:
             raise HTTPException(401, "Email atau password tidak cocok.")
@@ -80,7 +79,7 @@ def session(response: Response, user=Depends(require_session)):
 @router.post("/auth/logout", status_code=204)
 def logout(response: Response, token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None):
     if token:
-        with closing(connect()) as db, db:
+        with closing(connect()) as db, transaction(db):
             ensure_accounts(db)
             db.execute("DELETE FROM admin_sessions WHERE token=?", (token_hash(token),))
     response.delete_cookie(SESSION_COOKIE, httponly=True, samesite="strict", secure=cookie_secure())
@@ -88,19 +87,18 @@ def logout(response: Response, token: Annotated[str | None, Cookie(alias=SESSION
 
 @router.put("/auth/profile")
 def update_profile(body: Profil, user=Depends(require_admin)):
-    with closing(connect()) as db, db:
+    with closing(connect()) as db, transaction(db):
         try:
             db.execute("UPDATE admin_accounts SET name=?,email=?,photo=? WHERE id=?",
                        (body.name, body.email, body.photo, user["id"]))
-        except sqlite3.IntegrityError as e:
+        except INTEGRITY_ERRORS as e:
             raise HTTPException(409, "Email sudah digunakan.") from e
         return public_account(db.execute("SELECT * FROM admin_accounts WHERE id=?", (user["id"],)).fetchone())
 
 
 @router.put("/auth/password", status_code=204)
 def update_password(body: PasswordChange, response: Response, user=Depends(require_session)):
-    with closing(connect()) as db, db:
-        db.execute("BEGIN IMMEDIATE")
+    with closing(connect()) as db, transaction(db):
         row = db.execute("SELECT salt,hash FROM admin_accounts WHERE id=?", (user["id"],)).fetchone()
         if not hmac.compare_digest(digest(body.current, row["salt"]), row["hash"]):
             raise HTTPException(422, "Password saat ini tidak cocok.")
@@ -123,27 +121,26 @@ def create_account(body: AccountEdit):
         raise HTTPException(422, "Password awal wajib diisi.")
     key = secrets.token_hex(16)
     salt = secrets.token_bytes(16)
-    with closing(connect()) as db, db:
+    with closing(connect()) as db, transaction(db):
         try:
             db.execute("""INSERT INTO admin_accounts(id,name,email,role,active,salt,hash,password_changed_at)
                        VALUES(?,?,?,'admin',?,?,?,CURRENT_TIMESTAMP)""",
                        (key, body.name, body.email, body.active, salt, digest(body.password, salt)))
-        except sqlite3.IntegrityError as e:
+        except INTEGRITY_ERRORS as e:
             raise HTTPException(409, "Email sudah digunakan.") from e
         return public_account(db.execute("SELECT * FROM admin_accounts WHERE id=?", (key,)).fetchone())
 
 
 @router.put("/superadmin/akun/{key}")
 def edit_account(key: str, body: AccountEdit, user=Depends(require_superadmin)):
-    with closing(connect()) as db, db:
-        db.execute("BEGIN IMMEDIATE")
+    with closing(connect()) as db, transaction(db):
         previous = db.execute("SELECT active FROM admin_accounts WHERE id=? AND role='admin'", (key,)).fetchone()
         if previous is None:
             raise HTTPException(404, "Akun Admin tidak ditemukan.")
         try:
             db.execute("UPDATE admin_accounts SET name=?,email=?,active=? WHERE id=? AND role='admin'",
                                 (body.name, body.email, body.active, key))
-        except sqlite3.IntegrityError as e:
+        except INTEGRITY_ERRORS as e:
             raise HTTPException(409, "Email sudah digunakan.") from e
         if body.password:
             salt = secrets.token_bytes(16)

@@ -3,6 +3,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field, StringConstraints
+from app.database.storage import is_postgres, transaction
 from app.core.akses_transaksi import connect, require_admin
 
 router = APIRouter(prefix="/api/v1", tags=["Feedback"])
@@ -21,6 +22,8 @@ class StatusFeedback(BaseModel):
 
 
 def prepare(db):
+    if is_postgres(db):
+        return
     db.execute("""CREATE TABLE IF NOT EXISTS customer_feedback(
         id INTEGER PRIMARY KEY, name TEXT NOT NULL, comment TEXT NOT NULL,
         rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5), status TEXT NOT NULL DEFAULT 'Baru',
@@ -36,11 +39,11 @@ def feedback_row(row):
 
 @router.post("/feedback", status_code=201)
 def create(body: Feedback):
-    with closing(connect()) as db, db:
+    with closing(connect()) as db, transaction(db):
         prepare(db)
-        cursor = db.execute("INSERT INTO customer_feedback(name,comment,rating,publish_consent) VALUES(?,?,?,?)",
+        cursor = db.execute("INSERT INTO customer_feedback(name,comment,rating,publish_consent) VALUES(?,?,?,?) RETURNING id",
                             (body.name, body.comment, body.rating, body.publishConsent))
-        return {"id": cursor.lastrowid}
+        return {"id": cursor.fetchone()[0]}
 
 
 @router.get("/admin/feedback", dependencies=[Depends(require_admin)])
@@ -53,7 +56,7 @@ def list_feedback(response: Response):
 
 @router.patch("/admin/feedback/{key}", dependencies=[Depends(require_admin)])
 def update_status(key: int, body: StatusFeedback):
-    with closing(connect()) as db, db:
+    with closing(connect()) as db, transaction(db):
         prepare(db)
         if db.execute("UPDATE customer_feedback SET status=? WHERE id=?", (body.status, key)).rowcount != 1:
             raise HTTPException(404, "Feedback tidak ditemukan.")
@@ -62,7 +65,7 @@ def update_status(key: int, body: StatusFeedback):
 
 @router.delete("/admin/feedback/{key}", status_code=204, dependencies=[Depends(require_admin)])
 def delete_feedback(key: int):
-    with closing(connect()) as db, db:
+    with closing(connect()) as db, transaction(db):
         prepare(db)
         if db.execute("DELETE FROM customer_feedback WHERE id=?", (key,)).rowcount != 1:
             raise HTTPException(404, "Feedback tidak ditemukan.")

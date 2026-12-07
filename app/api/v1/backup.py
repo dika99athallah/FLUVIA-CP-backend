@@ -1,4 +1,4 @@
-"""Backup SQLite dan uji pemulihan ke database terpisah."""
+"""Backup dan uji pemulihan ke database terpisah."""
 
 import argparse
 from contextlib import closing
@@ -13,7 +13,9 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from app.database.storage import engine
 from app.core import akses_transaksi as auth
+from app.database import postgres_backup
 
 router = APIRouter(
     prefix="/api/v1/superadmin/backup",
@@ -29,7 +31,12 @@ class RestoreCheck(BaseModel):
 
 
 def directory():
-    return auth.DB.parent / "backups"
+    root = auth.DB.parent / "backups"
+    return root / "postgres" if engine() == "postgresql" else root
+
+
+def file_extension():
+    return ".dump" if engine() == "postgresql" else ".sqlite3"
 
 
 def open_readonly(path):
@@ -67,7 +74,7 @@ def snapshot(source, target, *, export=False):
 
 
 def locate(key: UUID):
-    path = directory() / f"fluvia-{key.hex}.sqlite3"
+    path = directory() / f"fluvia-{key.hex}{file_extension()}"
     if not path.is_file():
         raise HTTPException(404, "Backup tidak ditemukan.")
     return path
@@ -88,7 +95,7 @@ def describe(path):
 def list_backups(response: Response):
     response.headers["Cache-Control"] = "no-store"
     backups = []
-    for path in directory().glob("fluvia-*.sqlite3"):
+    for path in directory().glob(f"fluvia-*{file_extension()}"):
         try:
             backups.append(describe(path))
         except (FileNotFoundError, ValueError):
@@ -102,10 +109,13 @@ def create_backup(response: Response):
     try:
         root = directory()
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        target = root / f"fluvia-{uuid4().hex}.sqlite3"
+        target = root / f"fluvia-{uuid4().hex}{file_extension()}"
         with TemporaryDirectory(dir=root, prefix="pending-") as temp:
-            scratch = Path(temp) / "backup.sqlite3"
-            snapshot(auth.DB, scratch, export=True)
+            scratch = Path(temp) / ("backup" + file_extension())
+            if engine() == "postgresql":
+                postgres_backup.export(scratch)
+            else:
+                snapshot(auth.DB, scratch, export=True)
             scratch.replace(target)
         return describe(target)
     except (OSError, sqlite3.Error, ValueError) as error:
@@ -123,6 +133,11 @@ def download(key: UUID):
 def check_restore(key: UUID, body: RestoreCheck, response: Response):
     response.headers["Cache-Control"] = "no-store"
     source = locate(key)
+    if engine() == "postgresql":
+        try:
+            return postgres_backup.verify(source, body.nomor.strip().upper().lstrip("#"), DATA_TABLES)
+        except (ValueError, KeyError, IndexError) as error:
+            raise HTTPException(422, "Uji pemulihan PostgreSQL gagal. Pastikan database fluvia_restore_uji sudah disiapkan dan kosong.") from error
     with TemporaryDirectory(prefix="fluvia-restore-") as temp:
         restored = Path(temp) / "restore.sqlite3"
         try:
