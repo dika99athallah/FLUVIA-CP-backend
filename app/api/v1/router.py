@@ -69,11 +69,13 @@ def buat_pesanan(pesanan: Pesanan):
         bibit = sum(i["qty"] * i["harga"] for i in items if i["kategori"] == "bibit")
         if pesanan.paymentMethod == "dp" and not bibit:
             raise HTTPException(422, "DP hanya tersedia untuk pesanan bibit.")
-        bayar = total - bibit + (3 * bibit + 5) // 10 if pesanan.paymentMethod == "dp" else total
+        uses_dp = pesanan.paymentMethod == "dp"
+        bayar = total - bibit + (bibit + 1) // 2 if uses_dp else total
         hasil = {
             "status": "menunggu_konfirmasi",
             "total": total,
             "dibayarSekarang": bayar,
+            "dpPercentage": 50 if uses_dp else None,
             "sisa": total - bayar,
         }
         for _ in range(32):

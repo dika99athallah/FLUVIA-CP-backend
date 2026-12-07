@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.core.akses_transaksi import require_admin
 from . import router as orders
+from .pengaturan_stok import minimum_stock
 
 router = APIRouter(prefix="/api/v1", tags=["Katalog"])
 CATEGORY = {"Bibit": "bibit", "Pakan": "pakan", "Vitamin": "vitamin", "Obat Ikan": "obat"}
@@ -102,6 +103,8 @@ def save(p, key=None):
         db.execute("BEGIN IMMEDIATE")
         seed(db)
         if creating:
+            if "minimum" not in p.model_fields_set:
+                data["minimum"] = minimum_stock(db)
             db.execute("INSERT INTO katalog_produk(id,data,stock) VALUES(?,?,?)",(key,json.dumps(data),p.stock))
         else:
             row=db.execute("SELECT * FROM katalog_produk WHERE id=?",(key,)).fetchone()
